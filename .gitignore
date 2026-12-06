@@ -20,3 +20,9 @@ website-build/
 .coverage
 .tox
 /tabulate/_version.py
+
+# Quality sensor and OpenCode plugin are tracked despite the dot-directory ignore above.
+!.sensor/
+!.sensor/**
+!.opencode/
+!.opencode/**

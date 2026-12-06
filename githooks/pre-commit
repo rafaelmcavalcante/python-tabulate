@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+
+ROOT=$(git rev-parse --show-toplevel)
+BASE=$(git -C "$ROOT" rev-parse refs/tags/sensor-base)
+
+TMP_SENSOR=$(mktemp)
+TMP_HOOK=$(mktemp)
+cleanup() {
+    rm -f "$TMP_SENSOR" "$TMP_HOOK"
+}
+trap cleanup EXIT
+
+git -C "$ROOT" show "$BASE:githooks/pre-commit" > "$TMP_HOOK"
+if ! cmp -s "$TMP_HOOK" "$ROOT/githooks/pre-commit"; then
+    echo "SENSOR FAIL: githooks/pre-commit foi alterado (esperado: idêntico à base $BASE)." >&2
+    exit 1
+fi
+
+git -C "$ROOT" show "$BASE:.sensor/sensor.py" > "$TMP_SENSOR"
+PYTHON=${PYTHON:-python3}
+exec "$PYTHON" "$TMP_SENSOR" --root "$ROOT" --base "$BASE" --staged
