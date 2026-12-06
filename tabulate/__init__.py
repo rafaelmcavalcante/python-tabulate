@@ -1425,6 +1425,183 @@ def _bool(val):
         return False
 
 
+_TABULAR_DATA_ERROR = (
+    "\n\nTo build a table python-tabulate requires two-dimensional data "
+    "like a list of lists or similar."
+    "\nDid you forget a pair of extra [] or ',' in ()?"
+)
+
+
+def _is_mapping(value):
+    return hasattr(value, "keys") and hasattr(value, "values")
+
+
+def _is_cursor(value):
+    return (
+        hasattr(value, "description")
+        and hasattr(value, "fetchone")
+        and hasattr(value, "rowcount")
+    )
+
+
+def _is_dataclass_rows(rows):
+    return dataclasses is not None and bool(rows) and dataclasses.is_dataclass(rows[0])
+
+
+def _normalize_mapping_data(tabular_data, headers, showindex):
+    """Normalize a dict of iterables or a pandas.DataFrame into rows."""
+    index = None
+    if callable(tabular_data.values):
+        # likely a conventional dict
+        keys = tabular_data.keys()
+        try:
+            rows = list(izip_longest(*tabular_data.values()))  # columns have to be transposed
+        except TypeError as e:  # not iterable
+            raise TypeError(_TABULAR_DATA_ERROR) from e
+    elif hasattr(tabular_data, "index"):
+        # values is a property, has .index => it's likely a pandas.DataFrame (pandas 0.11.0)
+        keys = list(tabular_data)
+        if showindex in ["default", "always", True] and tabular_data.index.name is not None:
+            if isinstance(tabular_data.index.name, list):
+                keys[:0] = tabular_data.index.name
+            else:
+                keys[:0] = [tabular_data.index.name]
+        vals = tabular_data.values  # values matrix doesn't need to be transposed
+        # for DataFrames add an index per default
+        index = list(tabular_data.index)
+        rows = [list(row) for row in vals]
+    else:
+        raise ValueError("tabular data doesn't appear to be a dict or a DataFrame")
+
+    if headers == "keys":
+        headers = list(map(str, keys))  # headers should be strings
+    return rows, headers, index
+
+
+def _rows_from_dicts(rows, headers):
+    """Normalize a list of dict-like rows into rows and headers."""
+    uniq_keys = set()  # implements hashed lookup
+    keys = []  # storage for set
+    if headers == "firstrow":
+        firstdict = rows[0] if len(rows) > 0 else {}
+        keys.extend(firstdict.keys())
+        uniq_keys.update(keys)
+        rows = rows[1:]
+    for row in rows:
+        for k in row.keys():
+            # Save unique items in input order
+            if k not in uniq_keys:
+                keys.append(k)
+                uniq_keys.add(k)
+    if headers == "keys":
+        headers = keys
+    elif isinstance(headers, dict):
+        # a dict of headers for a list of dicts
+        headers = [headers.get(k, k) for k in keys]
+        headers = list(map(str, headers))
+    elif headers == "firstrow":
+        if len(rows) > 0:
+            headers = [firstdict.get(k, k) for k in keys]
+            headers = list(map(str, headers))
+        else:
+            headers = []
+    elif headers:
+        raise ValueError("headers for a list of dicts is not a dict or a keyword")
+    rows = [[row.get(k) for k in keys] for row in rows]
+    return rows, headers
+
+
+def _keys_headers_for_special_data(tabular_data, rows):
+    """Infer headers for headers="keys" special data, or return None."""
+    if not rows:
+        # an empty table (issue #81)
+        return []
+    if hasattr(tabular_data, "dtype") and tabular_data.dtype.names:
+        # numpy record array
+        return tabular_data.dtype.names
+    if isinstance(rows[0], tuple) and hasattr(rows[0], "_fields"):
+        # namedtuple
+        return list(map(str, rows[0]._fields))
+    return None
+
+
+def _rows_from_dataclasses(rows, headers):
+    """Normalize a list of dataclass instances into rows and headers."""
+    field_names = [field.name for field in dataclasses.fields(rows[0])]
+    if headers == "keys":
+        headers = field_names
+    rows = [
+        ([getattr(row, f) for f in field_names] if not _is_separating_line(row) else row)
+        for row in rows
+    ]
+    return rows, headers
+
+
+def _normalize_iterable_data(tabular_data, headers):
+    """Normalize an iterable of iterables, NumPy array or dataclass rows."""
+    try:
+        rows = list(tabular_data)
+    except TypeError as e:  # not iterable
+        raise TypeError(_TABULAR_DATA_ERROR) from e
+
+    if headers == "keys":
+        special = _keys_headers_for_special_data(tabular_data, rows)
+        if special is not None:
+            return rows, special
+
+    if rows and _is_mapping(rows[0]):
+        return _rows_from_dicts(rows, headers)
+    if headers == "keys" and _is_cursor(tabular_data):
+        # Python Database API cursor object (PEP 0249)
+        # print tabulate(cursor, headers='keys')
+        return rows, [column[0] for column in tabular_data.description]
+    if _is_dataclass_rows(rows):
+        return _rows_from_dataclasses(rows, headers)
+    if headers == "keys" and rows:
+        # keys are column indices
+        return rows, list(map(str, range(len(rows[0]))))
+    return rows, headers
+
+
+def _apply_showindex_str(rows, showindex, index):
+    """Add or remove an index column for a string showindex option."""
+    if showindex == "default":
+        if index is not None:
+            return _prepend_row_index(rows, index)
+        return rows
+    if showindex == "always":
+        if index is None:
+            index = list(range(len(rows)))
+        return _prepend_row_index(rows, index)
+    if showindex == "never":
+        return rows
+    return rows
+
+
+def _apply_showindex(rows, showindex, index):
+    """Add or remove an index column."""
+    if type(showindex) in [str, bytes]:
+        return _apply_showindex_str(rows, showindex, index)
+    if isinstance(showindex, Sized):
+        return _prepend_row_index(rows, list(showindex))
+    if isinstance(showindex, Iterable):
+        return _prepend_row_index(rows, showindex)
+    if _bool(showindex):
+        if index is None:
+            index = list(range(len(rows)))
+        return _prepend_row_index(rows, index)
+    return rows
+
+
+def _pad_headers(headers, rows):
+    """Pad with empty headers for initial columns if necessary."""
+    headers_pad = 0
+    if headers and rows:
+        headers_pad = max(0, len(rows[0]) - len(headers))
+        headers = [""] * headers_pad + headers
+    return headers, headers_pad
+
+
 def _normalize_tabular_data(tabular_data, headers, showindex="default"):
     """Transform a supported data type to a list of lists, and a list of headers,
     with headers padding.
@@ -1464,114 +1641,12 @@ def _normalize_tabular_data(tabular_data, headers, showindex="default"):
     except ValueError:  # numpy.ndarray, pandas.core.index.Index, ...
         headers = list(headers)
 
-    err_msg = (
-        "\n\nTo build a table python-tabulate requires two-dimensional data "
-        "like a list of lists or similar."
-        "\nDid you forget a pair of extra [] or ',' in ()?"
-    )
     index = None
-    if hasattr(tabular_data, "keys") and hasattr(tabular_data, "values"):
+    if _is_mapping(tabular_data):
         # dict-like and pandas.DataFrame?
-        if callable(tabular_data.values):
-            # likely a conventional dict
-            keys = tabular_data.keys()
-            try:
-                rows = list(izip_longest(*tabular_data.values()))  # columns have to be transposed
-            except TypeError as e:  # not iterable
-                raise TypeError(err_msg) from e
-
-        elif hasattr(tabular_data, "index"):
-            # values is a property, has .index => it's likely a pandas.DataFrame (pandas 0.11.0)
-            keys = list(tabular_data)
-            if showindex in ["default", "always", True] and tabular_data.index.name is not None:
-                if isinstance(tabular_data.index.name, list):
-                    keys[:0] = tabular_data.index.name
-                else:
-                    keys[:0] = [tabular_data.index.name]
-            vals = tabular_data.values  # values matrix doesn't need to be transposed
-            # for DataFrames add an index per default
-            index = list(tabular_data.index)
-            rows = [list(row) for row in vals]
-        else:
-            raise ValueError("tabular data doesn't appear to be a dict or a DataFrame")
-
-        if headers == "keys":
-            headers = list(map(str, keys))  # headers should be strings
-
-    else:  # it's a usual iterable of iterables, or a NumPy array, or an iterable of dataclasses
-        try:
-            rows = list(tabular_data)
-        except TypeError as e:  # not iterable
-            raise TypeError(err_msg) from e
-
-        if headers == "keys" and not rows:
-            # an empty table (issue #81)
-            headers = []
-        elif headers == "keys" and hasattr(tabular_data, "dtype") and tabular_data.dtype.names:
-            # numpy record array
-            headers = tabular_data.dtype.names
-        elif (
-            headers == "keys"
-            and len(rows) > 0
-            and isinstance(rows[0], tuple)
-            and hasattr(rows[0], "_fields")
-        ):
-            # namedtuple
-            headers = list(map(str, rows[0]._fields))
-        elif len(rows) > 0 and hasattr(rows[0], "keys") and hasattr(rows[0], "values"):
-            # dict-like object
-            uniq_keys = set()  # implements hashed lookup
-            keys = []  # storage for set
-            if headers == "firstrow":
-                firstdict = rows[0] if len(rows) > 0 else {}
-                keys.extend(firstdict.keys())
-                uniq_keys.update(keys)
-                rows = rows[1:]
-            for row in rows:
-                for k in row.keys():
-                    # Save unique items in input order
-                    if k not in uniq_keys:
-                        keys.append(k)
-                        uniq_keys.add(k)
-            if headers == "keys":
-                headers = keys
-            elif isinstance(headers, dict):
-                # a dict of headers for a list of dicts
-                headers = [headers.get(k, k) for k in keys]
-                headers = list(map(str, headers))
-            elif headers == "firstrow":
-                if len(rows) > 0:
-                    headers = [firstdict.get(k, k) for k in keys]
-                    headers = list(map(str, headers))
-                else:
-                    headers = []
-            elif headers:
-                raise ValueError("headers for a list of dicts is not a dict or a keyword")
-            rows = [[row.get(k) for k in keys] for row in rows]
-
-        elif (
-            headers == "keys"
-            and hasattr(tabular_data, "description")
-            and hasattr(tabular_data, "fetchone")
-            and hasattr(tabular_data, "rowcount")
-        ):
-            # Python Database API cursor object (PEP 0249)
-            # print tabulate(cursor, headers='keys')
-            headers = [column[0] for column in tabular_data.description]
-
-        elif dataclasses is not None and len(rows) > 0 and dataclasses.is_dataclass(rows[0]):
-            # Python's dataclass
-            field_names = [field.name for field in dataclasses.fields(rows[0])]
-            if headers == "keys":
-                headers = field_names
-            rows = [
-                ([getattr(row, f) for f in field_names] if not _is_separating_line(row) else row)
-                for row in rows
-            ]
-
-        elif headers == "keys" and len(rows) > 0:
-            # keys are column indices
-            headers = list(map(str, range(len(rows[0]))))
+        rows, headers, index = _normalize_mapping_data(tabular_data, headers, showindex)
+    else:
+        rows, headers = _normalize_iterable_data(tabular_data, headers)
 
     # take headers from the first row if necessary
     if headers == "firstrow" and len(rows) > 0:
@@ -1586,29 +1661,10 @@ def _normalize_tabular_data(tabular_data, headers, showindex="default"):
         headers = []
 
     headers = list(map(str, headers))
-    #    rows = list(map(list, rows))
     rows = [r if _is_separating_line(r) else list(r) for r in rows]
 
-    # add or remove an index column
-    showindex_is_a_str = type(showindex) in [str, bytes]
-    if showindex_is_a_str and showindex == "default" and index is not None:
-        rows = _prepend_row_index(rows, index)
-    elif isinstance(showindex, Sized) and not showindex_is_a_str:
-        rows = _prepend_row_index(rows, list(showindex))
-    elif isinstance(showindex, Iterable) and not showindex_is_a_str:
-        rows = _prepend_row_index(rows, showindex)
-    elif showindex == "always" or (_bool(showindex) and not showindex_is_a_str):
-        if index is None:
-            index = list(range(len(rows)))
-        rows = _prepend_row_index(rows, index)
-    elif showindex == "never" or (not _bool(showindex) and not showindex_is_a_str):
-        pass
-
-    # pad with empty headers for initial columns if necessary
-    headers_pad = 0
-    if headers and len(rows) > 0:
-        headers_pad = max(0, len(rows[0]) - len(headers))
-        headers = [""] * headers_pad + headers
+    rows = _apply_showindex(rows, showindex, index)
+    headers, headers_pad = _pad_headers(headers, rows)
 
     return rows, headers, headers_pad
 
